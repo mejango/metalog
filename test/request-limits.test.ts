@@ -2,16 +2,12 @@
 import {
   CLIENT_BURST,
   CLIENT_REFILL_PER_SECOND,
-  GATED_WORK_TIMEOUT_MS,
   MAX_TRACKED_CLIENTS,
-  SHED_RETRY_AFTER_SECONDS,
   clientKey,
   clientLimit,
   createGate,
-  gatedResponse,
   retryAfterSeconds,
   turnedAway,
-  unlessAborted,
 } from "@/lib/request-limits";
 import * as proxyModule from "@/proxy";
 import { NextRequest } from "next/server";
@@ -117,76 +113,38 @@ describe("createGate", () => {
     await second;
   });
 
-  it("frees the slot when the work throws", async () => {
+  it("frees the slot when the work throws, and throws the same error", async () => {
     const gate = createGate(1);
-    await expect(gate(async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    const bug = new Error("boom");
+    await expect(gate(async () => Promise.reject(bug))).rejects.toBe(bug);
     expect(await gate(async () => "next")).toBe("next");
   });
-});
 
-describe("createGate signal", () => {
-  const untilAborted = (signal: AbortSignal) =>
-    new Promise<never>((_, reject) =>
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
-    );
-
-  it("frees the slot when the caller goes away", async () => {
+  it("holds the slot while a response body is still being read", async () => {
     const gate = createGate(1);
-    const caller = new AbortController();
-    const held = gate(untilAborted, caller.signal);
+    let finish = () => {};
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("half"));
+        finish = () => controller.close();
+      },
+    });
+    const drawn = gate(async () => new Response(await new Response(body).arrayBuffer()));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(await gate(async () => "shed")).toBeNull();
-    caller.abort(new Error("client left"));
-    await expect(held).rejects.toThrow("client left");
+    finish();
+    expect(await (await drawn)?.text()).toBe("half");
     expect(await gate(async () => "admitted")).toBe("admitted");
   });
 
-  it("gives the work a signal even with no caller", async () => {
-    const gate = createGate(1);
-    expect(await gate(async (signal) => signal.aborted)).toBe(false);
-  });
-
-  it("allows one full indexer attempt (15 seconds) before giving up", () => {
-    expect(GATED_WORK_TIMEOUT_MS).toBeGreaterThan(15_000);
-    expect(GATED_WORK_TIMEOUT_MS).toBeLessThanOrEqual(30_000);
-  });
-});
-
-describe("gatedResponse", () => {
-  const live = () => new AbortController().signal;
-
-  it("answers 503 with Retry-After when shed, aborted or out of time, and throws the rest", async () => {
+  it("does not start work for a caller that has already gone", async () => {
     const gate = createGate(1);
     const caller = new AbortController();
-    const held = gatedResponse(gate, caller.signal, (signal) =>
-      unlessAborted(new Promise(() => {}), signal),
-    );
-    const shed = await gatedResponse(gate, live(), async () => new Response("late"));
-    expect(shed.status).toBe(503);
-    expect(shed.headers.get("retry-after")).toBe(String(SHED_RETRY_AFTER_SECONDS));
     caller.abort();
-    expect((await held).status).toBe(503);
-    expect(await (await gatedResponse(gate, live(), async () => new Response("ok"))).text()).toBe(
-      "ok",
-    );
-    await expect(
-      gatedResponse(gate, live(), async () => Promise.reject(new Error("bug"))),
-    ).rejects.toThrow("bug");
-    expect((await gatedResponse(gate, live(), async () => new Response("ok"))).status).toBe(200);
-  });
-});
-
-describe("unlessAborted", () => {
-  it("passes a shared read through and stops waiting on abort", async () => {
-    const live = new AbortController();
-    expect(await unlessAborted(Promise.resolve("read"), live.signal)).toBe("read");
-    await expect(unlessAborted(Promise.reject(new Error("down")), live.signal)).rejects.toThrow(
-      "down",
-    );
-    const never = new Promise<string>(() => {});
-    const waiting = unlessAborted(never, live.signal);
-    live.abort(new Error("gone"));
-    await expect(waiting).rejects.toThrow("gone");
-    await expect(unlessAborted(never, live.signal)).rejects.toThrow("gone");
+    let started = false;
+    expect(await gate(async () => (started = true), caller.signal)).toBeNull();
+    expect(started).toBe(false);
+    expect(await gate(async () => "next", new AbortController().signal)).toBe("next");
   });
 });
 
