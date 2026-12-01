@@ -325,3 +325,21 @@ Resources: `/Users/jango/Documents/jb/v6/evm/AGENTS.md`, `/Users/jango/Documents
 ### Review
 
 Node 26.13.1, npm 11.20.0 exact-lock install. Lint, typecheck, 181 unit tests in 24 files and the production build passed. A throwaway container on the same base image tag reported the flag in NODE_OPTIONS and a V8 heap limit of 2144 MB. Not verified: the full image build, memory under load, and the deployed service; merging redeploys production and stays with the owner.
+
+## 2026-12-01: Crawler defence, ported from juicebox-money#202 (R1)
+
+- [x] R1a `src/lib/request-limits.ts` and `test/request-limits.test.ts` are byte-identical copies of juicebox-money's: per-client token bucket (burst 240, refill 4 per second, at most 10,000 tracked clients) keyed on Railway's `X-Real-IP`, and an in-flight gate of 8.
+- [x] R1b A new `src/proxy.ts` calls `clientLimit` and does nothing else; its matcher skips `/_next/` and dotted asset paths.
+- [x] R1c No route here renders images or fetches media per request, so only the bucket is wired.
+- [x] R1d Repository checks, then a localhost burst: one client limited with 429, a second untouched.
+
+## Plan refinement
+
+- **Objective:** One client can no longer take most of this server, with the same rule, thresholds and file as juicebox-money#202 so every Railway web client is built the same way (owner, 2026-12-01); visitors, wallets, link-preview bots and search engines see no change at ordinary rates.
+- **System fit:** Railway's edge reaches the container directly and does not rate limit, so the app's proxy is the only place a per-client rule can run; `src/lib/request-limits.ts` owns every threshold and the path exclusions, the proxy and routes only call it, and pages, other API routes and the container definition are unaffected.
+- **Reuse and simplicity:** The module and its test are copied unchanged from juicebox-money rather than rewritten, with no dependency; the shared SDK is not the home for now by the owner's decision, and no route is gated that does not render images or fetch per-request media.
+- **Evidence and unknowns:** Thresholds come from juicebox-money's measured page views (9 to 16 proxied requests each, about 0.13 req/s per idle tab) and are not re-measured here; Railway documents `X-Real-IP` as the client address, a missing or malformed value is not limited, and the buckets live in one process so more replicas multiply the allowance.
+- **Verification:** The copied Vitest file, this repository's lint, typecheck, tests and build, and a localhost burst from two `X-Real-IP` values where the app can run without secrets; production behaviour is confirmed only after the owner merges, since merging redeploys.
+- **Resource budget:** One copied module, one copied test, the proxy and gated routes, one pull request; replan only if this toolchain forces the module to differ from the other copies.
+
+Review (R1, port): module and test are byte-identical to juicebox-money#202. Localhost standalone: 400 requests at 40 parallel from one address gave 243 answers of 200 and 157 of 429, a second address and static assets 200. No route is gated: none renders images or fetches media.
