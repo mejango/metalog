@@ -343,3 +343,21 @@ Node 26.13.1, npm 11.20.0 exact-lock install. Lint, typecheck, 181 unit tests in
 - **Resource budget:** One copied module, one copied test, the proxy and gated routes, one pull request; replan only if this toolchain forces the module to differ from the other copies.
 
 Review (R1, port): module and test are byte-identical to juicebox-money#202. Localhost standalone: 400 requests at 40 parallel from one address gave 243 answers of 200 and 157 of 429, a second address and static assets 200. No route is gated: none renders images or fetches media.
+
+## 2026-12-01: Crawler defence, review fixes (R2)
+
+- [x] R2a `clientLimit` is the only owner of path selection and counts everything except `/_next/static/`; the proxy has no matcher.
+- [x] R2b `X-Real-IP` is validated with `net.isIP`; anything else is not limited.
+- [x] R2c A turned-away answer is readable cross-origin (`Access-Control-Allow-Origin: *`, `Retry-After` exposed).
+- [x] R2d No route is gated here; the gate changes arrive only through the shared module.
+
+## Plan refinement
+
+- **Objective:** Close the review's findings on the six crawler defence pull requests without changing the thresholds: no path shape escapes the per-client limit, malformed addresses are not bucketed, a turned-away answer is readable cross-origin, and a gated slot cannot be held by a client that has gone.
+- **System fit:** `src/lib/request-limits.ts` stays the single owner and stays byte-identical across the six clients; the proxy loses its matcher so path selection has one home, and the indexer reads remain shared and uncancelled by any one visitor, as their owner requires.
+- **Reuse and simplicity:** `net.isIP`, `AbortSignal.any` and `AbortSignal.timeout` from the platform replace hand-written parsing and timers; no dependency and no new file beyond the handler-level tests the review asked for.
+- **Evidence and unknowns:** The reviewer's bypass URLs were confirmed against the old rule (any dotted path returned before counting); under the new rule a cold juicebox.money home view costs 22 counted requests (13 of them optimized images) and a project view 15, so 240 and 4 per second still hold; whether Railway's edge propagates a client disconnect to the container was not observed, so the 20 second limit is the backstop.
+- **Verification:** The shared test now covers malformed addresses, every path shape through the real proxy, the absent matcher, CORS headers and abort; then each repository's checks, a localhost burst including the former bypass URLs, and CI where it exists.
+- **Resource budget:** One pass over six branches with the module edited once and copied; replan only if a proxy without a matcher changes an existing route's behaviour.
+
+Review (R2): the former bypass URLs answer 429 past the burst on a localhost standalone build while a second address and `/_next/static/` do not; a malformed `X-Real-IP` is not limited; the 429 carries the CORS headers. A cold page view costs 12 to 22 counted requests (measured on juicebox.money, revnet.money and metalog.money), so the thresholds are unchanged. The browser suite (`npm run test:browser`) passed 87 with 1 skipped; local requests carry no `X-Real-IP`, so it shows the proxy breaks nothing, not that the limit engages.

@@ -7,6 +7,8 @@
  * and the routes only call it.
  */
 
+import { isIP } from "node:net";
+
 /**
  * Requests one client may make at once. A project page view makes 9 to 16
  * requests the proxy sees (the document, link prefetches, API reads), so this
@@ -31,6 +33,12 @@ export const OG_MAX_IN_FLIGHT = 8;
 export const SHED_RETRY_AFTER_SECONDS = 5;
 
 /**
+ * The longest a gated request may wait on its upstream reads before it gives
+ * its slot back. The indexer alone can take 15 seconds an attempt.
+ */
+export const GATED_WORK_TIMEOUT_MS = 20_000;
+
+/**
  * The client's address as Railway's edge reports it, or null.
  *
  * The socket peer is Railway's own 100.64.0.0/10 hop. `X-Real-IP` is the
@@ -42,9 +50,7 @@ export const SHED_RETRY_AFTER_SECONDS = 5;
  */
 export function clientKey(headers: Headers): string | null {
   const ip = headers.get("x-real-ip")?.trim() ?? "";
-  return /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:.]{2,45})$/i.test(ip) && /[.:]/.test(ip)
-    ? ip.toLowerCase()
-    : null;
+  return isIP(ip) ? ip.toLowerCase() : null;
 }
 
 type Bucket = { tokens: number; at: number };
@@ -87,35 +93,93 @@ export function retryAfterSeconds(
  * Runs at most `max` pieces of work at once and sheds the rest: `null` means
  * the work was not started. This bounds the work whatever number of addresses
  * the requests come from.
+ *
+ * The work receives a signal that aborts when the caller's does (the client
+ * went away) or after GATED_WORK_TIMEOUT_MS, so a slot cannot be held by a
+ * request nobody is waiting for. The slot is freed when the work settles, so
+ * the work must stop on that signal: pass it to its own fetches, and wait on
+ * shared reads with `unlessAborted`.
  */
 export function createGate(max: number) {
   let inFlight = 0;
-  return async function gate<T>(work: () => Promise<T>): Promise<T | null> {
+  return async function gate<T>(
+    work: (signal: AbortSignal) => Promise<T>,
+    caller?: AbortSignal,
+  ): Promise<T | null> {
     if (inFlight >= max) return null;
     inFlight++;
+    const limit = AbortSignal.timeout(GATED_WORK_TIMEOUT_MS);
     try {
-      return await work();
+      return await work(caller ? AbortSignal.any([caller, limit]) : limit);
     } finally {
       inFlight--;
     }
   };
 }
 
-/** The answer for a request turned away: 429 for a client, 503 for a route. */
+/**
+ * A gated route's answer: the work's response, or 503 with Retry-After when
+ * the gate is full, the client went away or the time ran out. Any other
+ * failure is the route's own and is thrown.
+ */
+export async function gatedResponse(
+  gate: ReturnType<typeof createGate>,
+  caller: AbortSignal,
+  work: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  let stopped: AbortSignal | undefined;
+  try {
+    const response = await gate((signal) => {
+      stopped = signal;
+      return work(signal);
+    }, caller);
+    return response ?? turnedAway(503, SHED_RETRY_AFTER_SECONDS);
+  } catch (error) {
+    if (stopped?.aborted) return turnedAway(503, SHED_RETRY_AFTER_SECONDS);
+    throw error;
+  }
+}
+
+/**
+ * Waits for a read this request shares with others, and so may not cancel,
+ * but no longer than the signal allows. The read carries on for its other
+ * waiters; this request stops holding anything for it.
+ */
+export function unlessAborted<T>(shared: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    shared.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
+/**
+ * The answer for a request turned away: 429 for a client, 503 for a route.
+ * Readable from any origin, so a public API's cross-origin caller sees the
+ * status and the wait instead of a CORS failure. It carries nothing else.
+ */
 export function turnedAway(status: 429 | 503, retryAfter: number): Response {
   return new Response(status === 429 ? "Too many requests. Try again shortly.\n" : null, {
     status,
-    headers: { "Retry-After": String(retryAfter), "Cache-Control": "no-store" },
+    headers: {
+      "Retry-After": String(retryAfter),
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "Retry-After",
+    },
   });
 }
 
 /**
  * The proxy's first step: the 429 for a client past its allowance, or null to
- * carry on. Build output under `/_next/` and dotted paths (static files,
- * robots.txt, sitemap.xml) are never counted, whatever the proxy's matcher is.
+ * carry on. This is the only place that decides which paths are counted, so a
+ * proxy must not narrow itself with a matcher. Everything is counted except
+ * hashed build output under `/_next/static/`: pages, API routes, RSC requests,
+ * public files and `/_next/image` all spend a request, whatever their shape.
  */
 export function clientLimit(pathname: string, headers: Headers): Response | null {
-  if (pathname.startsWith("/_next/") || pathname.includes(".")) return null;
+  if (pathname.startsWith("/_next/static/")) return null;
   const client = clientKey(headers);
   const wait = client ? retryAfterSeconds(client) : 0;
   return wait ? turnedAway(429, wait) : null;
