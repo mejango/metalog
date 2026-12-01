@@ -325,3 +325,53 @@ Resources: `/Users/jango/Documents/jb/v6/evm/AGENTS.md`, `/Users/jango/Documents
 ### Review
 
 Node 26.13.1, npm 11.20.0 exact-lock install. Lint, typecheck, 181 unit tests in 24 files and the production build passed. A throwaway container on the same base image tag reported the flag in NODE_OPTIONS and a V8 heap limit of 2144 MB. Not verified: the full image build, memory under load, and the deployed service; merging redeploys production and stays with the owner.
+
+## 2026-12-01: Crawler defence, ported from juicebox-money#202 (R1)
+
+- [x] R1a `src/lib/request-limits.ts` and `test/request-limits.test.ts` are byte-identical copies of juicebox-money's: per-client token bucket (burst 240, refill 4 per second, at most 10,000 tracked clients) keyed on Railway's `X-Real-IP`, and an in-flight gate of 8.
+- [x] R1b A new `src/proxy.ts` calls `clientLimit` and does nothing else; its matcher skips `/_next/` and dotted asset paths.
+- [x] R1c No route here renders images or fetches media per request, so only the bucket is wired.
+- [x] R1d Repository checks, then a localhost burst: one client limited with 429, a second untouched.
+
+## Plan refinement
+
+- **Objective:** One client can no longer take most of this server, with the same rule, thresholds and file as juicebox-money#202 so every Railway web client is built the same way (owner, 2026-12-01); visitors, wallets, link-preview bots and search engines see no change at ordinary rates.
+- **System fit:** Railway's edge reaches the container directly and does not rate limit, so the app's proxy is the only place a per-client rule can run; `src/lib/request-limits.ts` owns every threshold and the path exclusions, the proxy and routes only call it, and pages, other API routes and the container definition are unaffected.
+- **Reuse and simplicity:** The module and its test are copied unchanged from juicebox-money rather than rewritten, with no dependency; the shared SDK is not the home for now by the owner's decision, and no route is gated that does not render images or fetch per-request media.
+- **Evidence and unknowns:** Thresholds come from juicebox-money's measured page views (9 to 16 proxied requests each, about 0.13 req/s per idle tab) and are not re-measured here; Railway documents `X-Real-IP` as the client address, a missing or malformed value is not limited, and the buckets live in one process so more replicas multiply the allowance.
+- **Verification:** The copied Vitest file, this repository's lint, typecheck, tests and build, and a localhost burst from two `X-Real-IP` values where the app can run without secrets; production behaviour is confirmed only after the owner merges, since merging redeploys.
+- **Resource budget:** One copied module, one copied test, the proxy and gated routes, one pull request; replan only if this toolchain forces the module to differ from the other copies.
+
+Review (R1, port): module and test are byte-identical to juicebox-money#202. Localhost standalone: 400 requests at 40 parallel from one address gave 243 answers of 200 and 157 of 429, a second address and static assets 200. No route is gated: none renders images or fetches media.
+
+## 2026-12-01: Crawler defence, review fixes (R2)
+
+- [x] R2a `clientLimit` is the only owner of path selection and counts everything except `/_next/static/`; the proxy has no matcher.
+- [x] R2b `X-Real-IP` is validated with `net.isIP`; anything else is not limited.
+- [x] R2c A turned-away answer is readable cross-origin (`Access-Control-Allow-Origin: *`, `Retry-After` exposed).
+- [x] R2d No route is gated here; the gate changes arrive only through the shared module.
+
+## Plan refinement
+
+- **Objective:** Close the review's findings on the six crawler defence pull requests without changing the thresholds: no path shape escapes the per-client limit, malformed addresses are not bucketed, a turned-away answer is readable cross-origin, and a gated slot cannot be held by a client that has gone.
+- **System fit:** `src/lib/request-limits.ts` stays the single owner and stays byte-identical across the six clients; the proxy loses its matcher so path selection has one home, and the indexer reads remain shared and uncancelled by any one visitor, as their owner requires.
+- **Reuse and simplicity:** `net.isIP`, `AbortSignal.any` and `AbortSignal.timeout` from the platform replace hand-written parsing and timers; no dependency and no new file beyond the handler-level tests the review asked for.
+- **Evidence and unknowns:** The reviewer's bypass URLs were confirmed against the old rule (any dotted path returned before counting); under the new rule a cold juicebox.money home view costs 22 counted requests (13 of them optimized images) and a project view 15, so 240 and 4 per second still hold; whether Railway's edge propagates a client disconnect to the container was not observed, so the 20 second limit is the backstop.
+- **Verification:** The shared test now covers malformed addresses, every path shape through the real proxy, the absent matcher, CORS headers and abort; then each repository's checks, a localhost burst including the former bypass URLs, and CI where it exists.
+- **Resource budget:** One pass over six branches with the module edited once and copied; replan only if a proxy without a matcher changes an existing route's behaviour.
+
+Review (R2): the former bypass URLs answer 429 past the burst on a localhost standalone build while a second address and `/_next/static/` do not; a malformed `X-Real-IP` is not limited; the 429 carries the CORS headers. A cold page view costs 12 to 22 counted requests (measured on juicebox.money, revnet.money and metalog.money), so the thresholds are unchanged. The browser suite (`npm run test:browser`) passed 87 with 1 skipped; local requests carry no `X-Real-IP`, so it shows the proxy breaks nothing, not that the limit engages.
+
+## 2026-12-01: Crawler defence, gate simplified (R3)
+
+- [x] R3a The gate is a counter with try/finally: no timeout, no abort handling, no error conversion. `unlessAborted`, `gatedResponse` and `GATED_WORK_TIMEOUT_MS` are removed; R2d above is superseded.
+- [x] R3b A caller already gone at admission is not started. Gated routes read the image body inside the gate and are otherwise as they were before the gate.
+
+## Plan refinement
+
+- **Objective:** The render gate bounds work again and does nothing else: at most 8 in flight, the rest get 503 with `Retry-After`, and every other answer and error is what the route gave before the gate existed.
+- **System fit:** `src/lib/request-limits.ts` stays the single owner and byte-identical across the six clients; the gated routes keep only the wrapper and the body read, and the shared indexer reads are untouched.
+- **Reuse and simplicity:** This removes code: the abort and deadline machinery added in R2 let upstream work outlive its slot and retained a timer per admission, so it is deleted rather than patched.
+- **Evidence and unknowns:** A slot is now held for as long as the route's own upstream work takes even if the client has gone; from the code that is up to about 100 seconds for a card (two indexer reads at three 15 second attempts each, a 6 second logo fetch, the render) and about a minute for revnet-money's image route, while localhost runs with early disconnects freed all slots within 0.5 to 6.5 seconds.
+- **Verification:** The shared test covers shedding, release after success and after a rethrown error, a slot held while a body is still streaming, and a pre-aborted caller; route-level tests cover the same per gated route; then each repository's checks, the gate burst on the two gated clients, and CI.
+- **Resource budget:** One module edit copied to six branches and one push each; capping the worst-case hold belongs in the routes and is left for the owner to decide.
